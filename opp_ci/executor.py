@@ -875,15 +875,29 @@ def _is_full_commit_hash(ref):
     return re.fullmatch(r"[0-9a-f]{40}", ref) is not None
 
 
-def _baseline_checkout_shell(baseline):
+def _is_trailer_baseline(baseline):
+    """True when *baseline* names its commit with a commit trailer of the project
+    (the ``trailer`` form of opp_repl), not with a ``ref``."""
+    return bool(baseline.get("trailer")) and not baseline.get("ref")
+
+
+def _baseline_checkout_shell(baseline, kind=None, project_name=None):
     """A shell one-liner that idempotently checks out *baseline* into its folder
     relative to the cwd — for the in-container (opp_env catalog) podman path,
     where the project install dir only exists inside the container. Run via the
-    entry script's ``opp_env run -c`` (a login shell, in the install dir)."""
+    entry script's ``opp_env run -c`` (a login shell, in the install dir).
+
+    The ``trailer`` form needs the git history of the project, so opp_repl's
+    ``opp_checkout_test_baselines`` finds the baseline commit in the container.
+    The ``ref`` form keeps its own git commands."""
     repo = baseline["repository"]
     ref = baseline.get("ref")
     folder = baseline.get("folder") or "."
     q = shlex.quote
+    if _is_trailer_baseline(baseline):
+        # the same project discovery as the build stage; the container shell expands $<NAME>_ROOT
+        root_var = project_name.upper().replace("-", "_") + "_ROOT"
+        return f'opp_checkout_test_baselines --load @opp --load "${root_var}" -p {q(project_name)} {q(kind)}'
     cmd = (f"if [ -d {q(folder)}/.git ]; then git -C {q(folder)} fetch origin; "
            f"else git clone {q(_baseline_url(repo))} {q(folder)}; fi")
     if ref and _is_full_commit_hash(ref):
@@ -896,11 +910,32 @@ def _baseline_checkout_shell(baseline):
     return cmd
 
 
-def _checkout_baseline_on_host(baseline, kind, project_root, *, recorder=None):
+def _checkout_trailer_baseline_on_host(baseline, kind, project_root, project_name, on_output):
+    """Check out a ``trailer`` form *baseline* with opp_repl, which finds the
+    baseline commit from the history of the project in *project_root* and of the
+    baseline repository. opp_repl runs the git commands; its log tells how the
+    baseline follows from the two histories."""
+    from opp_repl.simulation.project import SimulationProject
+    from opp_repl.test.baseline import checkout_test_baseline, resolve_test_baseline
+    # the .opp file at the project root names the old refs before the first mark, so the name must be its name
+    simulation_project = SimulationProject(name=project_name or os.path.basename(project_root), root_folder=project_root,
+                                           test_parameters={kind: {"baseline": baseline}})
+    commit = checkout_test_baseline(kind, simulation_project=simulation_project)
+    lines = [f"{kind} baseline: {baseline['repository']} at {commit}"]
+    lines += ["  " + line for line in resolve_test_baseline(kind, simulation_project=simulation_project, fetch=False).get_description()]
+    for line in lines:
+        _logger.info("%s", line)
+        if on_output is not None:
+            on_output("out", line)
+
+
+def _checkout_baseline_on_host(baseline, kind, project_root, *, recorder=None, project_name=None):
     """Clone/fetch a resolved *baseline* into ``<project_root>/<folder>`` on the
     host (opp_env host path, or a bind-mounted podman project). Records a CHECKOUT
     stage and raises on failure — chart/statistical must fail loudly rather than
     silently report every result as ``only_current`` against a missing baseline.
+    The ``trailer`` form goes through opp_repl (see
+    :func:`_checkout_trailer_baseline_on_host`).
     """
     repo = baseline["repository"]
     ref = baseline.get("ref")
@@ -913,34 +948,37 @@ def _checkout_baseline_on_host(baseline, kind, project_root, *, recorder=None):
         # (echo_cmd) to the "cmd" stream — see the "no cosmetic commands" rule.
         recorder.begin(Stage.CHECKOUT, command=None)
     try:
-        if os.path.isdir(os.path.join(dest, ".git")):
-            res = run_external(["git", "fetch", "origin"], label=f"baseline fetch {repo}",
-                               cwd=dest, timeout=600, stream=True, on_output=on_output,
-                               echo_cmd=True)
+        if _is_trailer_baseline(baseline):
+            _checkout_trailer_baseline_on_host(baseline, kind, project_root, project_name, on_output)
         else:
-            os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
-            res = run_external(["git", "clone", url, dest], label=f"baseline clone {repo}",
-                               timeout=900, stream=True, on_output=on_output, echo_cmd=True)
-        if res.returncode != 0:
-            raise RuntimeError(f"{kind} baseline checkout {url} failed (exit {res.returncode})")
-        if ref:
-            target = ref
-            has_commit = _is_full_commit_hash(ref) and subprocess.run(
-                ["git", "cat-file", "-e", ref + "^{commit}"], cwd=dest, capture_output=True).returncode == 0
-            if not has_commit:
-                res = run_external(["git", "fetch", "origin", ref], label=f"baseline fetch {ref}",
+            if os.path.isdir(os.path.join(dest, ".git")):
+                res = run_external(["git", "fetch", "origin"], label=f"baseline fetch {repo}",
                                    cwd=dest, timeout=600, stream=True, on_output=on_output,
                                    echo_cmd=True)
-                if res.returncode != 0:
-                    raise RuntimeError(f"{kind} baseline fetch {ref} failed (exit {res.returncode})")
-                if not _is_full_commit_hash(ref):
-                    # a branch or a tag: take what the remote has now, not an older local branch
-                    target = "FETCH_HEAD"
-            res = run_external(["git", "checkout", "--detach", target], label=f"baseline checkout {ref}",
-                               cwd=dest, timeout=120, stream=True, on_output=on_output,
-                               echo_cmd=True)
+            else:
+                os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
+                res = run_external(["git", "clone", url, dest], label=f"baseline clone {repo}",
+                                   timeout=900, stream=True, on_output=on_output, echo_cmd=True)
             if res.returncode != 0:
-                raise RuntimeError(f"{kind} baseline checkout {ref} failed (exit {res.returncode})")
+                raise RuntimeError(f"{kind} baseline checkout {url} failed (exit {res.returncode})")
+            if ref:
+                target = ref
+                has_commit = _is_full_commit_hash(ref) and subprocess.run(
+                    ["git", "cat-file", "-e", ref + "^{commit}"], cwd=dest, capture_output=True).returncode == 0
+                if not has_commit:
+                    res = run_external(["git", "fetch", "origin", ref], label=f"baseline fetch {ref}",
+                                       cwd=dest, timeout=600, stream=True, on_output=on_output,
+                                       echo_cmd=True)
+                    if res.returncode != 0:
+                        raise RuntimeError(f"{kind} baseline fetch {ref} failed (exit {res.returncode})")
+                    if not _is_full_commit_hash(ref):
+                        # a branch or a tag: take what the remote has now, not an older local branch
+                        target = "FETCH_HEAD"
+                res = run_external(["git", "checkout", "--detach", target], label=f"baseline checkout {ref}",
+                                   cwd=dest, timeout=120, stream=True, on_output=on_output,
+                                   echo_cmd=True)
+                if res.returncode != 0:
+                    raise RuntimeError(f"{kind} baseline checkout {ref} failed (exit {res.returncode})")
     except Exception:
         if recorder is not None:
             recorder.end(1, status="failed")
@@ -956,7 +994,8 @@ def _provision_test_baseline(project, kind, project_root, *, opp_file=None, reco
     baseline repository. Used by the opp_env host path."""
     baseline = _resolve_test_baseline(project, kind, opp_file)
     if (baseline or {}).get("repository"):
-        _checkout_baseline_on_host(baseline, kind, project_root, recorder=recorder)
+        _checkout_baseline_on_host(baseline, kind, project_root, recorder=recorder,
+                                   project_name=_bare_project_name(project))
 
 
 def _resolve_project_dir(project, opp_file=None):
@@ -1740,10 +1779,11 @@ def _run_test_in_podman(project, kind, *, toolchain="none", recorder=None, **kwa
         if is_catalog:
             insert_at = next((i for i, (st, _a) in enumerate(run_stages)
                               if st == Stage.PROJECT_BUILD), len(run_stages))
-            run_stages.insert(insert_at, (Stage.CHECKOUT, [_baseline_checkout_shell(test_baseline)]))
+            run_stages.insert(insert_at, (Stage.CHECKOUT, [_baseline_checkout_shell(test_baseline, kind, repl_project)]))
         else:
             try:
-                _checkout_baseline_on_host(test_baseline, kind, mount_path, recorder=recorder)
+                _checkout_baseline_on_host(test_baseline, kind, mount_path, recorder=recorder,
+                                           project_name=_bare_project_name(project))
             except Exception as e:  # noqa: BLE001
                 if recorder is not None:
                     for st, _a in run_stages:
