@@ -3,18 +3,17 @@ import shlex
 import socket
 
 
-def _load_system_env_file(path):
-    """Overlay simple KEY=value lines from `path` into os.environ.
+def read_env_file(path):
+    """Parse the simple KEY=value lines of `path` into a dict.
 
-    Skips lines that don't parse as KEY=value, skips KEYs already set in
-    the environment (so values supplied by systemd's EnvironmentFile= or
-    by an interactive `export FOO=…` always win). Quiet no-op if the file
-    is missing — that's the normal case in a developer checkout.
+    Skips lines that don't parse as KEY=value. A missing or unreadable file
+    yields an empty dict — the normal case in a developer checkout.
     """
+    values = {}
     try:
         f = open(path)
     except OSError:
-        return
+        return values
     with f:
         for raw in f:
             line = raw.strip()
@@ -27,8 +26,19 @@ def _load_system_env_file(path):
             value = value.strip()
             if (len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'")):
                 value = value[1:-1]
-            if key and key not in os.environ:
-                os.environ[key] = value
+            if key:
+                values[key] = value
+    return values
+
+
+def _load_system_env_file(path):
+    """Overlay the env file at `path` into os.environ.
+
+    KEYs already set in the environment win, so values supplied by systemd's
+    EnvironmentFile= or by an interactive `export FOO=…` are never overridden.
+    """
+    for key, value in read_env_file(path).items():
+        os.environ.setdefault(key, value)
 
 
 # Pick up systemd-style shared config when running outside a unit
@@ -36,7 +46,15 @@ def _load_system_env_file(path):
 _load_system_env_file("/etc/opp_ci/opp_ci.env")
 
 
-DATABASE_URL = os.environ.get("OPP_CI_DATABASE_URL", "sqlite:///opp_ci.db")
+def with_postgres_driver(url):
+    """Pin a driverless postgresql:// URL to psycopg2, the driver the `postgres`
+    extra ships. SQLAlchemy 2.1 changed its own default to psycopg 3."""
+    scheme, sep, rest = url.partition("://")
+    return f"postgresql+psycopg2{sep}{rest}" if scheme == "postgresql" else url
+
+
+DATABASE_URL = with_postgres_driver(
+    os.environ.get("OPP_CI_DATABASE_URL", "sqlite:///opp_ci.db"))
 
 
 def _default_coordinator_url():

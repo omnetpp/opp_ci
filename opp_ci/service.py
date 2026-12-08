@@ -22,6 +22,7 @@ See ``plan/pending/uvx-service-management.md`` for the full design.
 """
 
 import os
+import secrets
 import shlex
 import shutil
 import subprocess
@@ -56,6 +57,19 @@ TLS_DIR = CONFIG_DIR + "/tls"
 LINUX_STATE_DIR = "/var/lib/opp_ci"
 MACOS_STATE_DIR = "/usr/local/var/opp_ci"
 MACOS_LOG_DIR = "/usr/local/var/log/opp_ci"
+
+SHARED_ENV_PATH = CONFIG_DIR + "/opp_ci.env"
+COORDINATOR_ENV_PATH = CONFIG_DIR + "/coordinator.env"
+
+# Peer authentication over the local socket: the role is the service user's
+# name, so no password has to be stored. The driver is explicit because --ref
+# may select an opp_ci that leaves the choice to SQLAlchemy.
+LOCAL_DATABASE_NAME = "opp_ci"
+LOCAL_DATABASE_URL = f"postgresql+psycopg2:///{LOCAL_DATABASE_NAME}?host=/var/run/postgresql"
+
+SUBID_FILES = ("/etc/subuid", "/etc/subgid")
+SUBID_MIN = 100000
+SUBID_COUNT = 65536
 
 SYSTEMD_DIR = "/etc/systemd/system"
 LAUNCHD_DIR = "/Library/LaunchDaemons"
@@ -277,7 +291,7 @@ def render_shared_env(spec, *, database_url=None):
     )
 
 
-def render_coordinator_env(spec):
+def render_coordinator_env(spec, *, session_secret=None):
     """``/etc/opp_ci/coordinator.env`` — coordinator runtime options.
 
     Includes ``OPP_CI_OPP_ENV_CMD=opp_env`` so dependency-lock / compatibility
@@ -289,6 +303,7 @@ def render_coordinator_env(spec):
             ("OPP_CI_COORDINATOR_PORT", spec.port),
             ("OPP_CI_COORDINATOR_TLS_CERT_FILE", spec.cert),
             ("OPP_CI_COORDINATOR_TLS_KEY_FILE", spec.key),
+            ("OPP_CI_SESSION_SECRET", session_secret),
             ("OPP_CI_OPP_ENV_CMD", "opp_env"),
         ],
         header="/etc/opp_ci/coordinator.env — opp_ci-coordinator options (0640 root:opp_ci)",
@@ -751,7 +766,7 @@ def render_manual_transcript(plan):
 
 class FileArtifact:
     def __init__(self, path, content, *, owner="root", group=None, mode=0o644,
-                 secret=False, keep_existing=False):
+                 secret=False, keep_existing=False, ensure_keys=()):
         self.path = path
         self.content = content
         self.owner = owner
@@ -760,6 +775,9 @@ class FileArtifact:
         self.secret = secret
         # keep_existing → don't overwrite if present (env files / tokens).
         self.keep_existing = keep_existing
+        # Env keys the service can't run without: appended to a kept file that
+        # lacks them (e.g. opp_ci.env written by an earlier worker install).
+        self.ensure_keys = ensure_keys
 
 
 class InstallPlan:
@@ -770,6 +788,8 @@ class InstallPlan:
         self.uv_copy = []         # (src, dst)
         self.provision_cmds = []  # (description, argv)
         self.lifecycle_cmds = []  # argv
+        self.local_postgres = False
+        self.notes = []
 
 
 def build_install_plan(spec, *, uvx=None):
@@ -788,12 +808,18 @@ def build_install_plan(spec, *, uvx=None):
              ["dscl", ".", "-create", f"/Users/{user}"]))
     else:
         plan.user_cmds.append(
+            (f"create system group '{group}'",
+             ["groupadd", "--system", "--force", group]))
+        plan.user_cmds.append(
             (f"create system user '{user}'",
              ["useradd", "--system", "--gid", group, "--home-dir", spec.state_dir,
               "--shell", "/bin/bash", "--comment", "opp_ci CI service", user]))
 
     for d, mode in [(CONFIG_DIR, "0750"), (WORKER_CONFIG_DIR, "0750"),
                     (spec.state_dir, "0750"), (TLS_DIR, "0750"),
+                    # `install -d` leaves implicitly created parents owned by
+                    # root, but uv and podman write below ~/.local/share.
+                    (os.path.dirname(spec.bindir), "0755"),
                     (spec.bindir, "0755")]:
         plan.user_cmds.append((f"create {d}",
                                ["install", "-d", "-o", user, "-g", group, "-m", mode, d]))
@@ -805,13 +831,25 @@ def build_install_plan(spec, *, uvx=None):
     _plan_uv_copy(plan, spec)
 
     # ── env files ────────────────────────────────────────────────────────
-    plan.files.append(FileArtifact(
-        f"{CONFIG_DIR}/opp_ci.env", render_shared_env(spec),
-        owner="root", group=group, mode=0o640, keep_existing=True))
+    configured = {}
     if spec.role == "coordinator":
+        configured = {**cfg.read_env_file(SHARED_ENV_PATH),
+                      **cfg.read_env_file(COORDINATOR_ENV_PATH)}
+        _plan_postgres(plan, spec, configured)
+    database_url = LOCAL_DATABASE_URL if plan.local_postgres else None
+    plan.files.append(FileArtifact(
+        SHARED_ENV_PATH, render_shared_env(spec, database_url=database_url),
+        owner="root", group=group, mode=0o640, keep_existing=True,
+        ensure_keys=("OPP_CI_DATABASE_URL",)))
+    if spec.role == "coordinator":
+        session_secret = None
+        if not configured.get("OPP_CI_SESSION_SECRET"):
+            session_secret = secrets.token_urlsafe(32)
         plan.files.append(FileArtifact(
-            f"{CONFIG_DIR}/coordinator.env", render_coordinator_env(spec),
-            owner="root", group=group, mode=0o640, keep_existing=True))
+            COORDINATOR_ENV_PATH,
+            render_coordinator_env(spec, session_secret=session_secret),
+            owner="root", group=group, mode=0o640, secret=True, keep_existing=True,
+            ensure_keys=("OPP_CI_SESSION_SECRET",)))
     else:
         plan.files.append(FileArtifact(
             spec.worker_env_path, render_worker_env(spec),
@@ -849,6 +887,74 @@ def _plan_uv_copy(plan, spec):
             plan.uv_copy.append((src, dst))
 
 
+def _plan_postgres(plan, spec, configured):
+    """Provision the local database unless this host already uses another one."""
+    if not spec.postgres:
+        return
+    url = configured.get("OPP_CI_DATABASE_URL")
+    if url and url != LOCAL_DATABASE_URL:
+        return
+    # Without a configured URL the coordinator has been running on SQLite in its
+    # working directory; switching it to an empty database would hide that data.
+    sqlite_path = os.path.join(spec.state_dir, "opp_ci.db")
+    if not url and os.path.exists(sqlite_path):
+        plan.notes.append(
+            f"Keeping the existing SQLite database {sqlite_path}. To move to "
+            f"PostgreSQL, set OPP_CI_DATABASE_URL in {SHARED_ENV_PATH}.")
+        return
+    plan.local_postgres = True
+    plan.provision_cmds.append(
+        (f"create PostgreSQL role '{spec.user}'",
+         ["sudo", "-u", "postgres", "createuser", spec.user]))
+    plan.provision_cmds.append(
+        (f"create PostgreSQL database '{LOCAL_DATABASE_NAME}'",
+         ["sudo", "-u", "postgres", "createdb", "-O", spec.user, LOCAL_DATABASE_NAME]))
+
+
+def _read_subids(path):
+    """Return the (owner, start, count) entries of a subuid/subgid file."""
+    entries = []
+    try:
+        with open(path) as f:
+            for line in f:
+                owner, _, rest = line.strip().partition(":")
+                start, _, count = rest.partition(":")
+                if owner and start.isdigit() and count.isdigit():
+                    entries.append((owner, int(start), int(count)))
+    except OSError:
+        pass
+    return entries
+
+
+def _free_subid_start(used):
+    """First start of an unused SUBID_COUNT-sized range, given (start, count)s."""
+    start = SUBID_MIN
+    for used_start, used_count in sorted(used):
+        if start + SUBID_COUNT <= used_start:
+            break
+        start = max(start, used_start + used_count)
+    return start
+
+
+def _plan_subids(plan, spec):
+    """Give the service user subordinate ids for rootless podman; useradd
+    allocates none for system accounts."""
+    entries = [_read_subids(path) for path in SUBID_FILES]
+    start = _free_subid_start([(s, c) for file in entries for _, s, c in file])
+    id_range = f"{start}-{start + SUBID_COUNT - 1}"
+    argv = ["usermod"]
+    for flag, file in zip(("--add-subuids", "--add-subgids"), entries):
+        if spec.user not in [owner for owner, _, _ in file]:
+            argv += [flag, id_range]
+    if len(argv) == 1:
+        return
+    plan.provision_cmds.append(
+        ("allocate subordinate ids for rootless podman", argv + [spec.user]))
+    plan.provision_cmds.append(
+        ("make an already used podman pick up the new ids",
+         ["sudo", "-u", spec.user, "-H", "sh", "-c", "cd && podman system migrate"]))
+
+
 def _plan_systemd(plan, spec, *, uvx=None):
     g = spec.group
     if spec.role == "coordinator":
@@ -867,16 +973,17 @@ def _plan_systemd(plan, spec, *, uvx=None):
         f"{SYSTEMD_DIR}/{TARGET_UNIT}", render_target_unit(), mode=0o644))
 
     # provisioning + lifecycle
-    if spec.role == "coordinator" and spec.postgres:
-        plan.provision_cmds.append(
-            ("provision local PostgreSQL (role + db + grant)",
-             ["sudo", "-u", "postgres", "createuser", spec.user]))
     if spec.role == "worker":
         plan.provision_cmds.append(
             ("enable lingering for rootless podman",
              ["loginctl", "enable-linger", spec.user]))
+        _plan_subids(plan, spec)
 
     plan.lifecycle_cmds.append(["systemctl", "daemon-reload"])
+    if spec.enable:
+        # The services are WantedBy the target, so boot only reaches them
+        # through an enabled target.
+        plan.lifecycle_cmds.append(["systemctl", "enable", TARGET_UNIT])
     unit = COORDINATOR_UNIT if spec.role == "coordinator" else spec.worker_unit
     if spec.enable and spec.start:
         plan.lifecycle_cmds.append(["systemctl", "enable", "--now", unit])
@@ -929,15 +1036,22 @@ def apply_plan(plan, *, echo=print):
     spec = plan.spec
     for desc, argv in plan.user_cmds:
         _run(argv, desc, echo=echo, tolerate=True)
+    if spec.os_kind == "linux" and not _user_exists(spec.user):
+        raise ServiceError(f"could not create the service user '{spec.user}'")
     for src, dst in plan.uv_copy:
         echo(f"  copy {src} → {dst}")
         os.makedirs(os.path.dirname(dst), exist_ok=True)
-        shutil.copy2(src, dst)
-        _chown(dst, spec.user, spec.group)
-        os.chmod(dst, 0o755)
+        # Replace instead of overwriting: a running unit keeps its uv busy
+        # (ETXTBSY), e.g. when adding a worker next to a live coordinator.
+        tmp = dst + ".new"
+        shutil.copy2(src, tmp)
+        _chown(tmp, spec.user, spec.group)
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, dst)
     for art in plan.files:
         if art.keep_existing and os.path.exists(art.path):
             echo(f"  keeping existing {art.path}")
+            _append_missing_keys(art, echo=echo)
             continue
         echo(f"  write {art.path} ({art.mode:04o})")
         os.makedirs(os.path.dirname(art.path), exist_ok=True)
@@ -965,6 +1079,28 @@ def _write(path, content, *, mode):
     with os.fdopen(fd, "w") as f:
         f.write(content)
     os.chmod(path, mode)
+
+
+def _append_missing_keys(art, *, echo):
+    existing = cfg.read_env_file(art.path)
+    wanted = [line for line in art.content.splitlines()
+              if line.partition("=")[0] in art.ensure_keys
+              and not existing.get(line.partition("=")[0])]
+    if not wanted:
+        return
+    with open(art.path, "a") as f:
+        for line in wanted:
+            echo(f"  add {line.partition('=')[0]} to {art.path}")
+            f.write(f"\n{line}\n")
+
+
+def _user_exists(user):
+    import pwd
+    try:
+        pwd.getpwnam(user)
+    except KeyError:
+        return False
+    return True
 
 
 def _chown(path, user, group):
@@ -1069,6 +1205,8 @@ def do_install(spec, *, echo=print):
     uvx = spec.uvx_path()
     _warn_if_uv_missing(spec, echo=echo)
     plan = build_install_plan(spec, uvx=uvx)
+    for note in plan.notes:
+        echo(f"# NOTE: {note}")
 
     if spec.dry_run:
         echo(render_manual_transcript(plan))
@@ -1078,6 +1216,10 @@ def do_install(spec, *, echo=print):
         echo("")
         echo(render_manual_transcript(plan))
         raise ServiceError("root privileges required to apply (see transcript above)")
+
+    if plan.local_postgres and not shutil.which("createdb"):
+        raise ServiceError("PostgreSQL is not installed. Install it (on Ubuntu: "
+                           "`apt install postgresql`) or pass --no-postgres.")
 
     apply_plan(plan, echo=echo)
     _print_migration_note(spec, echo=echo)

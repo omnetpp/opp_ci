@@ -56,9 +56,10 @@ service straight from the CLI — `opp_ci coordinator service install` /
 (refreshing on each restart). See [systemd.md](systemd.md) (Linux),
 [launchd.md](launchd.md) (macOS workers), and [nixos.md](nixos.md).
 
-The web UI requires login. Before the first start, set
-`OPP_CI_SESSION_SECRET` to a random value and create a bootstrap
-admin with `opp_ci user create`. To let users sign in with GitHub
+The web UI requires login. Create a bootstrap admin with
+`opp_ci user create`. `service install` generates
+`OPP_CI_SESSION_SECRET`; if you start the coordinator by hand, set it to
+a random value first. To let users sign in with GitHub
 instead of (or in addition to) local passwords, see
 [web-login.md](web-login.md) for the OAuth App setup and the
 role-mapping config.

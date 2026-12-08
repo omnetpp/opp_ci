@@ -78,7 +78,7 @@ A token with too low a role gets a tidy
 - **`image build-matrix --remote`** reads the matrix definition from the
   coordinator but builds the images on *this* host (podman is local). No
   multi-GB build context is shipped over HTTP.
-- **`worker register --remote --auto-tags`** detects capabilities on the
+- **`--remote worker register --auto-tags`** detects capabilities on the
   host running the CLI — usually *not* the worker host — so `--auto-tags`
   is only meaningful when the laptop is itself the worker being
   registered.

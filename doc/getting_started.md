@@ -22,7 +22,7 @@ For cloud deployment, you'll also need:
 
 ```bash
 # for general use
-uv tool install opp_ci
+uv tool install "opp_ci[all] @ git+https://github.com/omnetpp/opp_ci.git@main"
 
 # for development purposes
 cd ~/workspace/opp_ci

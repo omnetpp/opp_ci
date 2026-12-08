@@ -17,6 +17,9 @@ Run with: python -m unittest tests.test_service   (no pytest needed)
 """
 
 import os
+import shutil
+import subprocess
+import tempfile
 import unittest
 from unittest import mock
 
@@ -172,6 +175,177 @@ class ManualTranscriptTest(unittest.TestCase):
              mock.patch.object(service.cfg, "UVX", ""):
             plan = service.build_install_plan(spec, uvx=UVX)
         self.assertTrue(plan.uv_copy)
+
+
+class ProvisioningTest(unittest.TestCase):
+    """A fresh host must end up with everything the units depend on."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.shared_env = self.path("opp_ci.env")
+        self.coordinator_env = self.path("coordinator.env")
+        self.subuid = self.path("subuid")
+        self.subgid = self.path("subgid")
+        for name, value in [("SHARED_ENV_PATH", self.shared_env),
+                            ("COORDINATOR_ENV_PATH", self.coordinator_env),
+                            ("SUBID_FILES", (self.subuid, self.subgid)),
+                            ("LINUX_STATE_DIR", self.path("state"))]:
+            patcher = mock.patch.object(service, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def path(self, name):
+        return os.path.join(self.tmp.name, name)
+
+    def write(self, path, content):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(content)
+
+    def plan(self, spec):
+        return service.build_install_plan(spec, uvx=UVX)
+
+    def content(self, plan, path):
+        return next(a.content for a in plan.files if a.path == path)
+
+    def argvs(self, cmds):
+        return [argv for _, argv in cmds]
+
+    def apply_env_files(self, plan):
+        plan.files = [a for a in plan.files
+                      if a.path in (self.shared_env, self.coordinator_env)]
+        plan.user_cmds, plan.uv_copy = [], []
+        plan.provision_cmds, plan.lifecycle_cmds = [], []
+        with mock.patch.object(service, "_user_exists", return_value=True):
+            service.apply_plan(plan, echo=lambda line: None)
+
+    def test_group_is_created_before_user(self):
+        argvs = self.argvs(self.plan(coordinator_spec(user="opp-ci")).user_cmds)
+        self.assertEqual(argvs[0], ["groupadd", "--system", "--force", "opp-ci"])
+        self.assertEqual(argvs[1][0], "useradd")
+
+    def test_dot_local_is_owned_by_service_user(self):
+        for spec in (coordinator_spec(), worker_spec()):
+            dirs = [a[-1] for a in self.argvs(self.plan(spec).user_cmds)
+                    if a[0] == "install"]
+            dot_local = os.path.join(spec.home, ".local")
+            self.assertLess(dirs.index(dot_local), dirs.index(spec.bindir))
+
+    def test_missing_user_aborts_install(self):
+        plan = self.plan(coordinator_spec())
+        plan.user_cmds = []
+        with mock.patch.object(service, "_user_exists", return_value=False), \
+             self.assertRaises(service.ServiceError):
+            service.apply_plan(plan, echo=lambda line: None)
+
+    def test_uv_in_use_can_be_replaced(self):
+        src, dst = self.path("uv"), self.path("bin/uv")
+        shutil.copy2(shutil.which("sleep"), src)
+        os.makedirs(os.path.dirname(dst))
+        shutil.copy2(src, dst)
+        running = subprocess.Popen(["sleep", "60"], executable=dst)
+        self.addCleanup(running.wait)
+        self.addCleanup(running.kill)
+        plan = service.InstallPlan(worker_spec())
+        plan.uv_copy = [(src, dst)]
+        with mock.patch.object(service, "_user_exists", return_value=True):
+            service.apply_plan(plan, echo=lambda line: None)
+        self.assertEqual(os.listdir(os.path.dirname(dst)), ["uv"])
+
+    def test_postgres_role_database_and_url(self):
+        plan = self.plan(coordinator_spec(user="opp-ci"))
+        argvs = self.argvs(plan.provision_cmds)
+        self.assertIn(["sudo", "-u", "postgres", "createuser", "opp-ci"], argvs)
+        self.assertIn(["sudo", "-u", "postgres", "createdb", "-O", "opp-ci", "opp_ci"], argvs)
+        self.assertIn(f"OPP_CI_DATABASE_URL={service.LOCAL_DATABASE_URL}",
+                      self.content(plan, self.shared_env))
+
+    def test_database_url_driver_matches_postgres_extra(self):
+        pin = service.cfg.with_postgres_driver
+        self.assertEqual(pin("postgresql://u:p@h/db"), "postgresql+psycopg2://u:p@h/db")
+        for url in (service.LOCAL_DATABASE_URL, "postgresql+psycopg://h/db",
+                    "sqlite:///opp_ci.db"):
+            self.assertEqual(pin(url), url)
+
+    def test_no_local_postgres_when_disabled_or_configured_elsewhere(self):
+        self.assertFalse(self.plan(coordinator_spec(postgres=False)).local_postgres)
+        self.write(self.shared_env, "OPP_CI_DATABASE_URL=postgresql://db.example/ci\n")
+        plan = self.plan(coordinator_spec())
+        self.assertFalse(plan.local_postgres)
+        self.assertEqual(plan.provision_cmds, [])
+
+    def test_postgres_provisioning_is_retried_on_reinstall(self):
+        self.write(self.shared_env, f"OPP_CI_DATABASE_URL={service.LOCAL_DATABASE_URL}\n")
+        self.assertTrue(self.plan(coordinator_spec()).local_postgres)
+
+    def test_existing_sqlite_data_is_not_abandoned(self):
+        self.write(self.shared_env, "# no database url\n")
+        self.write(os.path.join(self.path("state"), "opp_ci.db"), "")
+        plan = self.plan(coordinator_spec())
+        self.assertFalse(plan.local_postgres)
+        self.assertNotIn("OPP_CI_DATABASE_URL", self.content(plan, self.shared_env))
+        self.assertIn("SQLite", plan.notes[0])
+
+    def test_missing_postgres_fails_before_any_change(self):
+        with mock.patch.object(service, "_is_root", return_value=True), \
+             mock.patch("shutil.which", return_value=None), \
+             mock.patch.object(service, "apply_plan") as apply_mock, \
+             self.assertRaises(service.ServiceError):
+            service.do_install(coordinator_spec(), echo=lambda line: None)
+        apply_mock.assert_not_called()
+
+    def test_session_secret_is_generated_per_install(self):
+        def secret():
+            body = self.content(self.plan(coordinator_spec()), self.coordinator_env)
+            return next(line for line in body.splitlines()
+                        if line.startswith("OPP_CI_SESSION_SECRET="))
+        first = secret()
+        self.assertGreaterEqual(len(first.partition("=")[2]), 32)
+        self.assertNotEqual(first, secret())
+
+    def test_required_keys_are_added_to_kept_env_files(self):
+        self.write(self.shared_env, "# written by a worker install")
+        self.write(self.coordinator_env, "OPP_CI_COORDINATOR_HOST=10.0.0.1\n")
+        self.apply_env_files(self.plan(coordinator_spec(host="0.0.0.0")))
+        shared = service.cfg.read_env_file(self.shared_env)
+        coordinator = service.cfg.read_env_file(self.coordinator_env)
+        self.assertEqual(shared["OPP_CI_DATABASE_URL"], service.LOCAL_DATABASE_URL)
+        self.assertTrue(coordinator["OPP_CI_SESSION_SECRET"])
+        self.assertEqual(coordinator["OPP_CI_COORDINATOR_HOST"], "10.0.0.1")
+
+    def test_existing_settings_survive_reinstall(self):
+        shared = "OPP_CI_DATABASE_URL=postgresql://db.example/ci\n"
+        coordinator = "OPP_CI_SESSION_SECRET=keep-me\n"
+        self.write(self.shared_env, shared)
+        self.write(self.coordinator_env, coordinator)
+        self.apply_env_files(self.plan(coordinator_spec()))
+        with open(self.shared_env) as f:
+            self.assertEqual(f.read(), shared)
+        with open(self.coordinator_env) as f:
+            self.assertEqual(f.read(), coordinator)
+
+    def test_worker_gets_unused_subid_range(self):
+        self.write(self.subuid, "alice:100000:65536\n")
+        self.write(self.subgid, "alice:100000:65536\nbob:165536:65536\n")
+        argvs = self.argvs(self.plan(worker_spec()).provision_cmds)
+        self.assertIn(["usermod", "--add-subuids", "231072-296607",
+                       "--add-subgids", "231072-296607", "opp_ci"], argvs)
+
+    def test_subid_range_fits_below_high_ranges(self):
+        self.assertEqual(service._free_subid_start([(4294000000, 900000)]), 100000)
+
+    def test_existing_subids_are_left_alone(self):
+        for path in (self.subuid, self.subgid):
+            self.write(path, "opp_ci:100000:65536\n")
+        argvs = self.argvs(self.plan(worker_spec()).provision_cmds)
+        self.assertEqual(argvs, [["loginctl", "enable-linger", "opp_ci"]])
+
+    def test_target_is_enabled_for_boot(self):
+        enable = ["systemctl", "enable", "opp_ci.target"]
+        for make in (coordinator_spec, worker_spec):
+            self.assertIn(enable, self.plan(make()).lifecycle_cmds)
+            self.assertNotIn(enable, self.plan(make(enable=False)).lifecycle_cmds)
 
 
 class NixosDetectorTest(unittest.TestCase):

@@ -21,10 +21,12 @@ host-nix jobs.
 ```bash
 # 1. Register the worker on the coordinator (mint a token). --auto-tags
 #    reads /etc/os-release, which is Linux-only, so pass explicit tags:
-opp_ci worker register --remote https://ci.example.org --name mac-1 \
+export OPP_CI_COORDINATOR_URL=https://ci.example.org OPP_CI_API_TOKEN=<admin-token>
+opp_ci --remote worker register --name mac-1 \
     --tags os:macos,os:macos-15,arch:arm64
 # 2. Install + start the worker LaunchDaemon with that token:
-sudo uvx opp_ci worker service install --name mac-1 \
+sudo uvx --from "opp_ci[client,podman] @ git+https://github.com/omnetpp/opp_ci.git@main" \
+    opp_ci worker service install --name mac-1 \
     --coordinator https://ci.example.org --token <token>
 ```
 

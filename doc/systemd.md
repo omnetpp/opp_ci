@@ -62,31 +62,89 @@ runtime options — all runtime config comes from env files (below).
 
 ## Install
 
-`uv`/`uvx` must be present for the **invoking** user. `service install`
-copies both binaries into the service user's `~/.local/bin/`
-(e.g. `/var/lib/opp_ci/.local/bin/`) so the same version is available to
-the daemon; the unit references that absolute path. It does **not**
-install uv for you — if uv/uvx are missing it warns and continues.
+### Prerequisites
 
-Coordinator host:
+`service install` does not install packages. On Ubuntu:
 
 ```bash
-sudo uvx opp_ci coordinator service install --host 0.0.0.0 --port 8080
-sudo uvx opp_ci coordinator service install --no-postgres   # use a remote DB
+sudo apt install git curl python3
+sudo apt install postgresql       # coordinator, unless --no-postgres
+sudo apt install podman uidmap    # worker, for --isolation podman
 ```
 
-Worker host:
+Install `uv` where root finds it too — `sudo` resets `PATH`, so a copy in
+your own `~/.local/bin` is not enough:
 
 ```bash
-# 1. Register the worker on the coordinator to mint a token:
-opp_ci worker register --remote https://ci.example.org --name builder-1 --auto-tags
+curl -LsSf https://astral.sh/uv/install.sh | \
+    sudo env UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh
+```
+
+`service install` copies `uv` and `uvx` into the service user's
+`~/.local/bin/` (e.g. `/var/lib/opp_ci/.local/bin/`) and the unit references
+that absolute path. If they are missing it warns and continues.
+
+opp_ci is not on PyPI. Install the admin CLI from GitHub, readable by the
+service user as well:
+
+```bash
+sudo env UV_TOOL_DIR=/opt/uv-tools UV_TOOL_BIN_DIR=/usr/local/bin \
+    uv tool install --python /usr/bin/python3 \
+    --with "opp_repl[all] @ git+https://github.com/omnetpp/opp_repl.git@opp_ci" \
+    --with-executables-from "opp-env @ git+https://github.com/omnetpp/opp_env.git@opp_ci" \
+    "opp_ci[web,postgres,client,podman] @ git+https://github.com/omnetpp/opp_ci.git@main"
+```
+
+The services do not use this copy; they run their own through `uvx`.
+
+For host-nix jobs (`--toolchain nix` without podman) the worker also needs
+Nix. The unit's `PATH` does not include the Nix profile, so link it:
+`sudo ln -s /nix/var/nix/profiles/default/bin/nix* /usr/local/bin/`.
+
+### Coordinator host
+
+```bash
+sudo opp_ci coordinator service install --host 0.0.0.0 --port 8080
+```
+
+Commands that use the database run as the service user, because PostgreSQL
+authenticates it by its OS account. Create the first web login:
+
+```bash
+cd / && sudo -u opp_ci -H opp_ci user create --username admin --role admin
+```
+
+With `--no-postgres`, set `OPP_CI_DATABASE_URL` in `/etc/opp_ci/opp_ci.env`
+yourself; until then the coordinator uses SQLite in `/var/lib/opp_ci`.
+
+### Worker host
+
+```bash
+# 1. Register the worker to mint a token. Run this on the worker host, because
+#    --auto-tags describes the machine it runs on. Needs an admin API token.
+export OPP_CI_COORDINATOR_URL=https://ci.example.org OPP_CI_API_TOKEN=<admin-token>
+opp_ci --remote worker register --name builder-1 --auto-tags
 # 2. Install + start the worker service with that token:
-sudo uvx opp_ci worker service install --name builder-1 \
+sudo opp_ci worker service install --name builder-1 \
     --coordinator https://ci.example.org --token <token>
 ```
 
+### Both on one host
+
+Install the coordinator as above, then register directly in its database and
+point the worker at localhost:
+
+```bash
+cd / && sudo -u opp_ci -H opp_ci worker register --name builder-1 --auto-tags
+sudo opp_ci worker service install --name builder-1 \
+    --coordinator http://127.0.0.1:8080 --token <token>
+```
+
+### Starting and enabling
+
 By default `install` **enables-on-boot and starts** the service
-(`systemctl enable --now`). Opt out with `--no-enable` / `--no-start`.
+(`systemctl enable --now`, plus `systemctl enable opp_ci.target`, which pulls
+the services in at boot). Opt out with `--no-enable` / `--no-start`.
 
 **Worker token guard:** if you pass no `--token` and none is already in
 the env file, auto-start is skipped with a message; set the token, then
@@ -116,11 +174,18 @@ the env file, auto-start is skipped with a message; set the token, then
 
 ### What install provisions
 
-- The `--user` system account (default `opp_ci`, home `/var/lib/opp_ci`).
+- The `--user` system account and its group (default `opp_ci`, home `/var/lib/opp_ci`).
 - `/etc/opp_ci`, `/etc/opp_ci/workers`, `/var/lib/opp_ci`, the TLS dir.
 - uv/uvx copied to the service user (see above).
-- coordinator: local PostgreSQL (role + db + grant + detected port → `OPP_CI_DATABASE_URL`), unless `--no-postgres`.
+- coordinator: a generated `OPP_CI_SESSION_SECRET`.
+- coordinator: a role and an `opp_ci` database in the local PostgreSQL, and the
+  matching `OPP_CI_DATABASE_URL` (peer authentication, default port). Skipped with
+  `--no-postgres`, when another URL is already configured, or when the
+  coordinator already has a SQLite database in `/var/lib/opp_ci`.
 - worker: rootless podman (subuid/subgid, `enable-linger`, `podman system migrate`).
+
+A re-install keeps existing env files. It only adds the database URL and the
+session secret if they are missing.
 
 ## Configuration (env files)
 
@@ -129,7 +194,7 @@ Runtime options live in env files; the command line stays generic.
 | File | Read by | Mode | Keys |
 |---|---|---|---|
 | `/etc/opp_ci/opp_ci.env` | both | 0640 root:opp_ci | `OPP_CI_DATABASE_URL` |
-| `/etc/opp_ci/coordinator.env` | coordinator | 0640 root:opp_ci | `OPP_CI_COORDINATOR_HOST/PORT/TLS_CERT_FILE/TLS_KEY_FILE`, `OPP_CI_OPP_ENV_CMD` |
+| `/etc/opp_ci/coordinator.env` | coordinator | 0640 root:opp_ci | `OPP_CI_COORDINATOR_HOST/PORT/TLS_CERT_FILE/TLS_KEY_FILE`, `OPP_CI_SESSION_SECRET`, `OPP_CI_OPP_ENV_CMD` |
 | `/etc/opp_ci/workers/<name>.env` | one worker | 0600 opp_ci:opp_ci | `OPP_CI_COORDINATOR_URL`, `OPP_CI_WORKER_TOKEN`, `OPP_CI_WORKER_POLL_INTERVAL`, `OPP_CI_WORKER_HEARTBEAT_INTERVAL`, `OPP_CI_WORKER_NICENESS`, `OPP_CI_OPP_ENV_CMD` |
 
 `OPP_CI_OPP_ENV_CMD` is set to `opp_env` on both roles — the bare console
